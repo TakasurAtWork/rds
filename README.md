@@ -801,3 +801,201 @@ Do not make the factory methods that return components asynchronous. This will m
 ## Final Thoughts
 
 This document has attempted to explain both the *why* and the *how* of constructing well-architected software using the RDS pattern. The principles outlined here are applicable across various domains and can be adapted to fit specific project needs. While the examples use an event discovery system, the same patterns apply to any domain requiring clean separation of concerns, testability, and maintainability. The key is understanding the underlying principles and applying them consistently throughout your codebase.
+
+## Example Project Structure
+
+This repository demonstrates the RDS architecture with multiple dependency containers organized hierarchically:
+
+### Dependency Container Hierarchy
+
+```
+📂 RDS Project
+├── 📁 AppDependencyContainer (Root)
+│   ├── 📁 EventDiscoveryDependencyContainer
+│   │   └── Manages event search components
+│   ├── 📁 AuthenticationDependencyContainer
+│   │   └── Manages authentication and session
+│   ├── 📁 LocationDependencyContainer
+│   │   └── Manages location services
+│   └── 📁 ViewDependencyContainer
+│       └── Manages ViewModels with injected dependencies
+```
+
+### Container Responsibilities
+
+#### 1. AppDependencyContainer
+The root-level container that coordinates all framework-level containers. It provides:
+- Singleton access pattern via `AppDependencyContainer.shared`
+- Lazy initialization of framework containers
+- Convenience methods for common operations
+- Central point for dependency management
+
+**Location:** [`RDS/AppDependencyContainer.swift`](RDS/AppDependencyContainer.swift)
+
+#### 2. EventDiscoveryDependencyContainer
+Manages the event discovery framework components:
+- Creates `EventSearchRepository` instances
+- Maintains stateful `EventSearchDatastore`
+- Provides `EventSearchService` implementations
+- Handles event-related data flow
+
+**Location:** [`RDS/EventDiscovery/dependency-container/EventDiscoveryDependencyContainer.swift`](RDS/EventDiscovery/dependency-container/EventDiscoveryDependencyContainer.swift)
+
+#### 3. AuthenticationDependencyContainer
+Manages authentication and user session components:
+- Creates `AuthenticationService` instances
+- Maintains `SessionManager` state
+- Provides `UserProfileService`
+- Handles credential storage via `CredentialStore`
+
+**Location:** [`RDS/Authentication/dependency-container/AuthenticationDependencyContainer.swift`](RDS/Authentication/dependency-container/AuthenticationDependencyContainer.swift)
+
+**Key Components:**
+- `AuthenticationService` - Handles login/logout operations
+- `SessionManager` - Maintains authentication state
+- `UserProfileService` - Manages user profile data
+- `CredentialStore` - Secure credential storage
+
+#### 4. LocationDependencyContainer
+Manages location services and geofencing:
+- Creates `LocationService` instances
+- Maintains `LocationTracker` state
+- Provides `GeofencingService`
+- Handles geocoding operations
+
+**Location:** [`RDS/Location/dependency-container/LocationDependencyContainer.swift`](RDS/Location/dependency-container/LocationDependencyContainer.swift)
+
+**Key Components:**
+- `LocationService` - Current location and permissions
+- `GeofencingService` - Region monitoring
+- `LocationTracker` - Location state management
+- `Geocoder` - Reverse geocoding
+
+#### 5. ViewDependencyContainer
+Manages view-level dependencies and ViewModels:
+- Creates ViewModel instances with proper dependencies
+- Coordinates between framework containers
+- Ensures ViewModels receive required services
+
+**Location:** [`RDS/Views/dependency-container/ViewDependencyContainer.swift`](RDS/Views/dependency-container/ViewDependencyContainer.swift)
+
+**Factory Methods:**
+- `makeHomeViewModel()` - Creates HomeViewModel with EventSearchRepository
+- `makeMapViewModel()` - Creates MapViewModel with EventSearchRepository
+- `makeSettingsViewModel()` - Creates SettingsViewModel with AuthenticationService
+
+### Usage Examples
+
+#### Basic Usage - Getting a Repository
+
+```swift
+// Access the shared app container
+let appContainer = AppDependencyContainer.shared
+
+// Get a repository directly
+let eventRepository = appContainer.makeEventSearchRepository()
+
+// Use the repository
+let events = try await eventRepository.getAllEvents()
+```
+
+#### Using ViewModels with Dependency Injection
+
+```swift
+// In your SwiftUI View
+struct HomeView: View {
+    @StateObject private var viewModel: HomeViewModel
+    
+    init() {
+        let container = AppDependencyContainer.shared.viewDependencyContainer
+        _viewModel = StateObject(wrappedValue: container.makeHomeViewModel())
+    }
+    
+    var body: some View {
+        // View implementation
+    }
+}
+```
+
+#### Accessing Framework-Specific Containers
+
+```swift
+// Access specific framework containers
+let authContainer = AppDependencyContainer.shared.authenticationDependencyContainer
+let authService = authContainer.makeAuthenticationService()
+
+let locationContainer = AppDependencyContainer.shared.locationDependencyContainer
+let locationService = locationContainer.makeLocationService()
+```
+
+#### Using Multiple Services Together
+
+```swift
+// ViewModels automatically receive coordinated dependencies
+class HomeViewModel: ObservableObject {
+    private let eventSearchRepository: EventSearchRepository
+    
+    init(eventSearchRepository: EventSearchRepository) {
+        self.eventSearchRepository = eventSearchRepository
+    }
+    
+    func loadEvents() async {
+        // Repository handles all coordination internally
+        events = try await eventSearchRepository.getAllEvents()
+    }
+}
+```
+
+### Benefits of This Architecture
+
+1. **Separation of Concerns**: Each container manages its own domain
+2. **Testability**: Easy to inject mock dependencies for testing
+3. **Maintainability**: Changes to one container don't affect others
+4. **Scalability**: New containers can be added without modifying existing code
+5. **Type Safety**: All dependencies are strongly typed
+6. **Single Source of Truth**: Stateful components are managed centrally
+
+### Adding New Containers
+
+To add a new dependency container:
+
+1. Create the container class in an appropriate directory
+2. Define factory methods for your components
+3. Add the container as a lazy property in `AppDependencyContainer`
+4. Update `ViewDependencyContainer` if ViewModels need the new services
+
+Example:
+
+```swift
+// 1. Create new container
+public class NotificationDependencyContainer {
+    public init() {
+        self.notificationManager = NotificationManager()
+    }
+    
+    public func makeNotificationService() -> NotificationService {
+        MainNotificationService(manager: self.notificationManager)
+    }
+    
+    private let notificationManager: NotificationManager
+}
+
+// 2. Add to AppDependencyContainer
+public lazy var notificationDependencyContainer: NotificationDependencyContainer = {
+    NotificationDependencyContainer()
+}()
+
+// 3. Add convenience method
+public func makeNotificationService() -> NotificationService {
+    return notificationDependencyContainer.makeNotificationService()
+}
+```
+
+### Best Practices
+
+1. **Keep Containers Focused**: Each container should manage a single domain
+2. **Use Lazy Initialization**: Containers should be created only when needed
+3. **Maintain Singleton Pattern**: Only one instance of AppDependencyContainer
+4. **Inject Dependencies**: Never create dependencies directly in ViewModels
+5. **Use Protocols**: Always reference dependencies via protocols/interfaces
+6. **Document Responsibilities**: Clearly document what each container manages
