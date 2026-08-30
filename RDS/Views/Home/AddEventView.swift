@@ -2,68 +2,49 @@
 //  AddEventView.swift
 //  RDS
 //
-//  Created by Takasur Azeem on 12/7/25.
-//
 
 import SwiftUI
-import CoreLocation
 
 struct AddEventView: View {
-    @Environment(\.dismiss) var dismiss
-    @ObservedObject var viewModel: HomeViewModel
-    
-    @State private var eventName = ""
-    @State private var location = ""
-    @State private var date = Date()
-    @State private var latitude = 37.7749
-    @State private var longitude = -122.4194
-    @State private var isCreating = false
-    
+
+    let viewModel: HomeViewModel
+
     var body: some View {
-        NavigationView {
+        NavigationStack {
             Form {
-                Section(header: Text("Event Details")) {
+                Section("Event Details") {
                     TextField("Event Name", text: $eventName)
                     TextField("Location", text: $location)
                     DatePicker("Date", selection: $date, displayedComponents: [.date, .hourAndMinute])
                 }
-                
-                Section(header: Text("Coordinates")) {
-                    HStack {
-                        Text("Latitude")
-                        Spacer()
+
+                Section("Coordinates") {
+                    LabeledContent("Latitude") {
                         TextField("37.7749", value: $latitude, format: .number)
-                            .keyboardType(.decimalPad)
+                            .keyboardType(.numbersAndPunctuation)
                             .multilineTextAlignment(.trailing)
                     }
-                    
-                    HStack {
-                        Text("Longitude")
-                        Spacer()
+
+                    LabeledContent("Longitude") {
                         TextField("-122.4194", value: $longitude, format: .number)
-                            .keyboardType(.decimalPad)
+                            .keyboardType(.numbersAndPunctuation)
                             .multilineTextAlignment(.trailing)
                     }
                 }
-                
+
                 Section {
                     Button(action: createEvent) {
-                        if isCreating {
-                            HStack {
-                                Spacer()
+                        HStack {
+                            Spacer()
+                            if isCreating {
                                 ProgressView()
-                                    .progressViewStyle(CircularProgressViewStyle())
                                 Text("Creating...")
                                     .padding(.leading, 8)
-                                Spacer()
-                            }
-                        } else {
-                            HStack {
-                                Spacer()
+                            } else {
                                 Text("Create Event")
                                     .fontWeight(.semibold)
-                                Spacer()
                             }
+                            Spacer()
                         }
                     }
                     .disabled(isCreating || !isFormValid)
@@ -72,7 +53,7 @@ struct AddEventView: View {
             .navigationTitle("Add Event")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
+                ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") {
                         dismiss()
                     }
@@ -80,32 +61,38 @@ struct AddEventView: View {
             }
         }
     }
-    
+
     private var isFormValid: Bool {
-        !eventName.isEmpty && !location.isEmpty
+        !eventName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    
+
     private func createEvent() {
         isCreating = true
-        
+
         Task {
-            let success = await viewModel.createEvent(
+            let created = await viewModel.createEvent(
                 name: eventName,
                 location: location,
                 date: date,
                 latitude: latitude,
                 longitude: longitude
             )
-            
+
             isCreating = false
-            
-            if success {
+
+            if created {
                 dismiss()
             }
         }
     }
-}
 
-#Preview {
-    AddEventView(viewModel: AppDependencyContainer.shared.viewDependencyContainer.makeHomeViewModel())
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var eventName = ""
+    @State private var location = ""
+    @State private var date = Date()
+    @State private var latitude = 37.7749
+    @State private var longitude = -122.4194
+    @State private var isCreating = false
 }

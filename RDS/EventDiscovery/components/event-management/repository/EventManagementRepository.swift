@@ -1,22 +1,15 @@
 import Foundation
 
-/// Repository protocol for managing event CRUD operations
-public protocol EventManagementRepository {
-    /// Creates a new event
-    /// - Parameter event: The event to create
-    /// - Returns: The created event with any server-assigned properties
+/// Create, update, delete and read the user's events.
+public protocol EventManagementRepository: Sendable {
     func createEvent(_ event: Event) async throws -> Event
-    
-    /// Updates an existing event
-    /// - Parameter event: The event to update
-    /// - Returns: The updated event
     func updateEvent(_ event: Event) async throws -> Event
-    
-    /// Deletes an event by ID
-    /// - Parameter id: The ID of the event to delete
     func deleteEvent(byId id: String) async throws
-    
-    /// Gets all events managed by the user
-    /// - Returns: Array of all events
     func getAllEvents() async throws -> [Event]
+
+    /// The current events, and every subsequent change to them.
+    ///
+    /// Consumers that need to stay in step - two screens showing the same list -
+    /// observe this instead of each fetching and holding a private copy.
+    func observeEvents() async -> AsyncStream<[Event]>
 }

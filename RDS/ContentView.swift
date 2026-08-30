@@ -2,38 +2,42 @@
 //  ContentView.swift
 //  RDS
 //
-//  Created by Takasur Azeem on 12/7/25.
-//
 
 import SwiftUI
 
 struct ContentView: View {
-    @State private var selectedTab = 0
-    
+
+    init(viewDependencyContainer: ViewDependencyContainer) {
+        _homeViewModel = State(initialValue: viewDependencyContainer.makeHomeViewModel())
+        _mapViewModel = State(initialValue: viewDependencyContainer.makeMapViewModel())
+        _settingsViewModel = State(initialValue: viewDependencyContainer.makeSettingsViewModel())
+    }
+
     var body: some View {
         TabView(selection: $selectedTab) {
-            HomeView()
+            HomeView(viewModel: homeViewModel)
                 .tabItem {
                     Label("Home", systemImage: "house.fill")
                 }
                 .tag(0)
-            
-            MapView()
+
+            MapView(viewModel: mapViewModel)
                 .tabItem {
                     Label("Map", systemImage: "map.fill")
                 }
                 .tag(1)
-            
-            SettingsView()
+
+            SettingsView(viewModel: settingsViewModel)
                 .tabItem {
                     Label("Settings", systemImage: "gearshape.fill")
                 }
                 .tag(2)
         }
-        .accentColor(.blue)
+        .tint(.blue)
     }
-}
 
-#Preview {
-    ContentView()
+    @State private var homeViewModel: HomeViewModel
+    @State private var mapViewModel: MapViewModel
+    @State private var settingsViewModel: SettingsViewModel
+    @State private var selectedTab = 0
 }

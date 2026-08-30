@@ -1,22 +1,13 @@
 import Foundation
 
-/// Service protocol for event management operations
-protocol EventManagementService {
-    /// Creates a new event
-    /// - Parameter event: The event to create
-    /// - Returns: The created event with any server-assigned properties
+/// Talks to whatever actually owns events remotely.
+///
+/// Named in domain terms - create, update, delete - and not in transport terms.
+/// No caller can tell whether this is REST, GraphQL, or a local file, which is
+/// what lets the transport change without a single call site moving.
+protocol EventManagementService: Sendable {
     func createEvent(_ event: Event) async throws -> Event
-    
-    /// Updates an existing event
-    /// - Parameter event: The event to update
-    /// - Returns: The updated event
     func updateEvent(_ event: Event) async throws -> Event
-    
-    /// Deletes an event by ID
-    /// - Parameter id: The ID of the event to delete
     func deleteEvent(byId id: String) async throws
-    
-    /// Gets all events managed by the user
-    /// - Returns: Array of all events
     func getAllEvents() async throws -> [Event]
 }

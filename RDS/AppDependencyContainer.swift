@@ -2,73 +2,95 @@
 //  AppDependencyContainer.swift
 //  RDS
 //
-//  Created by Takasur Azeem on 12/7/25.
-//
 
 import Foundation
 
-/// App-level Dependency Container that manages all framework-level dependency containers
-/// Holds references to various framework dependency containers following the RDS architecture
-public class AppDependencyContainer {
-    
-    // MARK: - Shared Instance
-    
-    /// Singleton instance - there should only be one AppDependencyContainer per app
-    public static let shared = AppDependencyContainer()
-    
-    // MARK: - Framework Dependency Containers
-    
-    /// Event Discovery framework dependency container
-    /// Manages all RDS components related to event discovery
-    public lazy var eventDiscoveryDependencyContainer: EventDiscoveryDependencyContainer = {
-        EventDiscoveryDependencyContainer()
-    }()
-    
-    /// Authentication framework dependency container
-    /// Manages all authentication and user session components
-    public lazy var authenticationDependencyContainer: AuthenticationDependencyContainer = {
-        AuthenticationDependencyContainer()
-    }()
-    
-    /// Location framework dependency container
-    /// Manages all location services and geofencing components
-    public lazy var locationDependencyContainer: LocationDependencyContainer = {
-        LocationDependencyContainer()
-    }()
-    
-    /// View dependency container
-    /// Manages ViewModels and their dependencies
-    @MainActor
-    public lazy var viewDependencyContainer: ViewDependencyContainer = {
-        ViewDependencyContainer(appDependencyContainer: self)
-    }()
-    
-    // MARK: - Initialization
-    
-    private init() {
-        // Private initializer to enforce singleton pattern
+/// The application's root Dependency Container.
+///
+/// Owns exactly one instance of each framework container, constructed eagerly at
+/// launch. There is deliberately no `shared` singleton: the guide's whole case
+/// for Providers is that a component should be handed what it needs rather than
+/// reach for a global, and a reference implementation that ships
+/// `AppDependencyContainer.shared` teaches the opposite. The single instance is
+/// created once in `RDSApp` and passed down through the SwiftUI environment.
+///
+/// Children are `let`, not `lazy var`. A `lazy var` on a shared container is a
+/// data race - two tasks touching it for the first time can both run the
+/// initialiser - and the object it duplicates is precisely the one that must be
+/// unique, because it owns a framework's Datastores.
+///
+/// `@MainActor` because one of its children must be (see
+/// `LocationDependencyContainer`). Everything it hands out is `Sendable` and
+/// usable from any task.
+@MainActor
+public final class AppDependencyContainer {
+
+    public init(
+        logProvider: any LoggingProvider,
+        dateProvider: any DateProvider,
+        eventSearchAPIKeyProvider: any EventSearchAPIKeyProvider,
+        keychainService: String
+    ) {
+        self.eventDiscoveryDependencyContainer = EventDiscoveryDependencyContainer(
+            eventSearchAPIKeyProvider: eventSearchAPIKeyProvider,
+            logProvider: logProvider,
+            dateProvider: dateProvider
+        )
+
+        self.authenticationDependencyContainer = AuthenticationDependencyContainer(
+            keychainService: keychainService,
+            logProvider: logProvider,
+            dateProvider: dateProvider
+        )
+
+        self.locationDependencyContainer = LocationDependencyContainer(
+            logProvider: logProvider,
+            dateProvider: dateProvider
+        )
     }
-    
-    // MARK: - Convenience Methods
-    
-    /// Convenience method to get an EventSearchRepository
-    /// This demonstrates how the app can easily access repositories through the container hierarchy
-    public func makeEventSearchRepository() -> EventSearchRepository {
-        return eventDiscoveryDependencyContainer.makeEventSearchRepository()
+
+    // MARK: - Repository Factories
+
+    public func makeEventSearchRepository() -> any EventSearchRepository {
+        eventDiscoveryDependencyContainer.makeEventSearchRepository()
     }
-    
-    /// Convenience method to get an EventManagementRepository
-    public func makeEventManagementRepository() -> EventManagementRepository {
-        return eventDiscoveryDependencyContainer.makeEventManagementRepository()
+
+    public func makeEventManagementRepository() -> any EventManagementRepository {
+        eventDiscoveryDependencyContainer.makeEventManagementRepository()
     }
-    
-    /// Convenience method to get a LocationService
-    public func makeLocationService() -> LocationService {
-        return locationDependencyContainer.makeLocationService()
+
+    public func makeAuthenticationRepository() -> any AuthenticationRepository {
+        authenticationDependencyContainer.makeAuthenticationRepository()
     }
-    
-    /// Convenience method to get an AuthenticationService
-    public func makeAuthenticationService() -> AuthenticationService {
-        return authenticationDependencyContainer.makeAuthenticationService()
+
+    public func makeLocationRepository() -> any LocationRepository {
+        locationDependencyContainer.makeLocationRepository()
     }
+
+    public func makeGeocodingRepository() -> any GeocodingRepository {
+        locationDependencyContainer.makeGeocodingRepository()
+    }
+
+    public func makeGeofencingRepository() -> any GeofencingRepository {
+        locationDependencyContainer.makeGeofencingRepository()
+    }
+
+    // MARK: - Cross-framework Providers
+    //
+    // Published as Provider protocols so one framework can be fed by another
+    // without either one naming the other's concrete types.
+
+    public func makeCurrentLocationProvider() -> any CurrentLocationProvider {
+        locationDependencyContainer.makeCurrentLocationProvider()
+    }
+
+    public func makeCurrentUserProvider() -> any CurrentUserProvider {
+        authenticationDependencyContainer.makeCurrentUserProvider()
+    }
+
+    // MARK: - Private Properties
+
+    private let eventDiscoveryDependencyContainer: EventDiscoveryDependencyContainer
+    private let authenticationDependencyContainer: AuthenticationDependencyContainer
+    private let locationDependencyContainer: LocationDependencyContainer
 }

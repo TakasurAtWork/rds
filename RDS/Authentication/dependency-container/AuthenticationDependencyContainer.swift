@@ -1,147 +1,57 @@
-//
-//  AuthenticationDependencyContainer.swift
-//  RDS
-//
-//  Created by Takasur Azeem on 12/7/25.
-//
-
 import Foundation
 
-/// Authentication-level Dependency Container that manages authentication-related components
-/// This container handles user authentication, session management, and related services
-public class AuthenticationDependencyContainer {
-    
-    // MARK: - Initialization
-    
-    public init() {
-        // Initialize stateful components
-        self.sessionManager = SessionManager()
+/// Builds the Authentication framework's components and owns its session state.
+///
+/// The framework previously exposed `makeAuthenticationService()` publicly and
+/// had no Repository and no Datastore at all, so consumers talked straight to a
+/// Service and each screen kept its own idea of whether anyone was signed in.
+/// Only the Repository is public now.
+public final class AuthenticationDependencyContainer: Sendable {
+
+    public init(
+        keychainService: String,
+        logProvider: any LoggingProvider,
+        dateProvider: any DateProvider
+    ) {
+        self.logProvider = logProvider
+        self.dateProvider = dateProvider
+        self.sessionDatastore = MainSessionDatastore()
+        self.credentialDatastore = KeychainCredentialDatastore(service: keychainService)
     }
-    
+
     // MARK: - Public Factory Methods
-    
-    /// Creates a new AuthenticationService instance
-    /// Services are ephemeral and should be created as needed
-    public func makeAuthenticationService() -> AuthenticationService {
-        MainAuthenticationService(
-            sessionManager: self.sessionManager,
-            credentialStore: makeCredentialStore()
+
+    public func makeAuthenticationRepository() -> any AuthenticationRepository {
+        MainAuthenticationRepository(
+            sessionDatastore: sessionDatastore,
+            credentialDatastore: credentialDatastore,
+            service: makeAuthenticationService(),
+            logProvider: logProvider
         )
     }
-    
-    /// Creates a new UserProfileService instance
-    public func makeUserProfileService() -> UserProfileService {
-        MainUserProfileService(
-            sessionManager: self.sessionManager
-        )
+
+    /// How other frameworks learn who the user is.
+    ///
+    /// Handed out as the Provider protocol, never as `MainSessionDatastore`, so
+    /// nothing outside this framework depends on how session state is held.
+    public func makeCurrentUserProvider() -> any CurrentUserProvider {
+        sessionDatastore
     }
-    
+
     // MARK: - Private Factory Methods
-    
-    private func makeCredentialStore() -> CredentialStore {
-        KeychainCredentialStore()
-    }
-    
-    // MARK: - Private Properties (Stateful Components)
-    
-    /// Session manager maintains user session state
-    private let sessionManager: SessionManager
-}
 
-// MARK: - Supporting Types
+    private func makeAuthenticationService() -> any AuthenticationService {
+        StaticAuthenticationService(dateProvider: dateProvider)
+    }
 
-/// Protocol for authentication services
-public protocol AuthenticationService {
-    func login(username: String, password: String) async throws -> Bool
-    func logout() async throws
-    func isAuthenticated() -> Bool
-}
+    // MARK: - Private Properties
 
-/// Main implementation of AuthenticationService
-public class MainAuthenticationService: AuthenticationService {
-    private let sessionManager: SessionManager
-    private let credentialStore: CredentialStore
-    
-    init(sessionManager: SessionManager, credentialStore: CredentialStore) {
-        self.sessionManager = sessionManager
-        self.credentialStore = credentialStore
-    }
-    
-    public func login(username: String, password: String) async throws -> Bool {
-        // Simulate authentication - in a real app, this would call an API
-        try await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
-        
-        // Store credentials securely
-        try credentialStore.store(username: username, password: password)
-        
-        // Update session
-        sessionManager.setAuthenticated(true)
-        sessionManager.setUsername(username)
-        
-        return true
-    }
-    
-    public func logout() async throws {
-        // Clear credentials
-        try credentialStore.clear()
-        
-        // Clear session
-        sessionManager.setAuthenticated(false)
-        sessionManager.setUsername(nil)
-    }
-    
-    public func isAuthenticated() -> Bool {
-        return sessionManager.isAuthenticated
-    }
-}
-
-/// Protocol for user profile services
-public protocol UserProfileService {
-    func getCurrentUser() -> String?
-}
-
-/// Main implementation of UserProfileService
-public class MainUserProfileService: UserProfileService {
-    private let sessionManager: SessionManager
-    
-    init(sessionManager: SessionManager) {
-        self.sessionManager = sessionManager
-    }
-    
-    public func getCurrentUser() -> String? {
-        return sessionManager.username
-    }
-}
-
-/// Session manager maintains authentication state
-public class SessionManager {
-    @Published public private(set) var isAuthenticated: Bool = false
-    @Published public private(set) var username: String?
-    
-    func setAuthenticated(_ authenticated: Bool) {
-        self.isAuthenticated = authenticated
-    }
-    
-    func setUsername(_ username: String?) {
-        self.username = username
-    }
-}
-
-/// Protocol for credential storage
-public protocol CredentialStore {
-    func store(username: String, password: String) throws
-    func clear() throws
-}
-
-/// Keychain-based credential store (simplified for example)
-public class KeychainCredentialStore: CredentialStore {
-    public func store(username: String, password: String) throws {
-        // In a real app, this would use Keychain Services
-        // For now, this is a placeholder
-    }
-    
-    public func clear() throws {
-        // In a real app, this would clear from Keychain
-        // For now, this is a placeholder
-    }
+    /// Held as the concrete type because it is published under two protocols -
+    /// `SessionDatastore` to this framework's Repository, `CurrentUserProvider`
+    /// to everyone else. A Dependency Container is the one place allowed to know
+    /// a concrete type; nothing it hands out does.
+    private let sessionDatastore: MainSessionDatastore
+    private let credentialDatastore: any CredentialDatastore
+    private let logProvider: any LoggingProvider
+    private let dateProvider: any DateProvider
 }

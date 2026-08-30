@@ -1,191 +1,98 @@
-//
-//  LocationDependencyContainer.swift
-//  RDS
-//
-//  Created by Takasur Azeem on 12/7/25.
-//
-
 import Foundation
 import CoreLocation
 
-/// Location-level Dependency Container that manages location-related services
-/// This container handles location tracking, geocoding, and related functionality
-public class LocationDependencyContainer {
-    
-    // MARK: - Initialization
-    
-    public init() {
-        // Initialize stateful components
-        self.locationManager = CLLocationManager()
-        self.locationTracker = LocationTracker(locationManager: self.locationManager)
+/// Builds the Location framework's components and owns their state.
+///
+/// **Documented deviation.** This container is `@MainActor`, so its factories -
+/// while still synchronous, as the guide requires - can only be called from the
+/// main actor. `CLLocationManager` is main-affine and its delegate callbacks must
+/// land in one predictable isolation domain, so the alternative is a lock around
+/// every piece of request bookkeeping in the Service.
+///
+/// What matters is that the *products* stay unrestricted: every Repository handed
+/// out here is `Sendable` and callable from any task. The isolation stops at the
+/// container.
+///
+/// Both platform managers are created here, one per component. They are not
+/// shared, because `CLLocationManager` has a single `delegate` slot and two
+/// components attaching to it means the second silently steals the first's
+/// callbacks.
+@MainActor
+public final class LocationDependencyContainer {
+
+    public init(
+        logProvider: any LoggingProvider,
+        dateProvider: any DateProvider
+    ) {
+        self.logProvider = logProvider
+
+        self.locationService = CoreLocationService(locationManager: CLLocationManager())
+        self.locationDatastore = MainLocationDatastore()
+
+        self.geocodingService = CoreLocationGeocodingService()
+        self.geocodingDatastore = MainGeocodingDatastore(
+            coreDatastore: KeyedExpiringDatastore(
+                wrapping: KeyedTwoLevelDatastore(
+                    levelOne: KeyedMemoryDatastore(),
+                    levelTwo: KeyedFileDatastore(purpose: "geocoding", logProvider: logProvider)
+                ),
+                timeToLive: Self.geocodingTimeToLive,
+                dateProvider: dateProvider
+            )
+        )
+
+        self.geofencingService = CoreLocationGeofencingService()
+        self.geofencingDatastore = MainGeofencingDatastore(
+            coreDatastore: KeyedFileDatastore(purpose: "geofencing", logProvider: logProvider)
+        )
     }
-    
+
     // MARK: - Public Factory Methods
-    
-    /// Creates a new LocationService instance
-    /// Services are ephemeral and should be created as needed
-    public func makeLocationService() -> LocationService {
-        MainLocationService(
-            locationTracker: self.locationTracker,
-            geocoder: makeGeocoder()
+
+    public func makeLocationRepository() -> any LocationRepository {
+        makeMainLocationRepository()
+    }
+
+    /// What other frameworks receive when they need coordinates.
+    public func makeCurrentLocationProvider() -> any CurrentLocationProvider {
+        makeMainLocationRepository()
+    }
+
+    public func makeGeocodingRepository() -> any GeocodingRepository {
+        MainGeocodingRepository(
+            datastore: geocodingDatastore,
+            service: geocodingService,
+            logProvider: logProvider
         )
     }
-    
-    /// Creates a new GeofencingService instance
-    public func makeGeofencingService() -> GeofencingService {
-        MainGeofencingService(
-            locationManager: self.locationManager
+
+    public func makeGeofencingRepository() -> any GeofencingRepository {
+        MainGeofencingRepository(
+            datastore: geofencingDatastore,
+            service: geofencingService,
+            logProvider: logProvider
         )
     }
-    
+
     // MARK: - Private Factory Methods
-    
-    private func makeGeocoder() -> Geocoder {
-        CoreLocationGeocoder()
-    }
-    
-    // MARK: - Private Properties (Stateful Components)
-    
-    /// Core Location manager for system location services
-    private let locationManager: CLLocationManager
-    
-    /// Location tracker maintains current location state
-    private let locationTracker: LocationTracker
-}
 
-// MARK: - Supporting Types
+    private func makeMainLocationRepository() -> MainLocationRepository {
+        MainLocationRepository(
+            datastore: locationDatastore,
+            service: locationService,
+            logProvider: logProvider
+        )
+    }
 
-/// Protocol for location services
-public protocol LocationService {
-    func getCurrentLocation() async throws -> CLLocationCoordinate2D
-    func requestLocationPermission() async -> Bool
-    func reverseGeocode(coordinate: CLLocationCoordinate2D) async throws -> String
-}
+    // MARK: - Private Properties
 
-/// Main implementation of LocationService
-public class MainLocationService: LocationService {
-    private let locationTracker: LocationTracker
-    private let geocoder: Geocoder
-    
-    init(locationTracker: LocationTracker, geocoder: Geocoder) {
-        self.locationTracker = locationTracker
-        self.geocoder = geocoder
-    }
-    
-    public func getCurrentLocation() async throws -> CLLocationCoordinate2D {
-        return try await locationTracker.getCurrentLocation()
-    }
-    
-    public func requestLocationPermission() async -> Bool {
-        return await locationTracker.requestPermission()
-    }
-    
-    public func reverseGeocode(coordinate: CLLocationCoordinate2D) async throws -> String {
-        return try await geocoder.reverseGeocode(coordinate: coordinate)
-    }
-}
+    private static let geocodingTimeToLive: TimeInterval = 7 * 24 * 60 * 60
 
-/// Protocol for geofencing services
-public protocol GeofencingService {
-    func startMonitoring(region: CLCircularRegion)
-    func stopMonitoring(region: CLCircularRegion)
-}
-
-/// Main implementation of GeofencingService
-public class MainGeofencingService: GeofencingService {
-    private let locationManager: CLLocationManager
-    
-    init(locationManager: CLLocationManager) {
-        self.locationManager = locationManager
-    }
-    
-    public func startMonitoring(region: CLCircularRegion) {
-        locationManager.startMonitoring(for: region)
-    }
-    
-    public func stopMonitoring(region: CLCircularRegion) {
-        locationManager.stopMonitoring(for: region)
-    }
-}
-
-/// Location tracker manages current location state
-public class LocationTracker: NSObject, CLLocationManagerDelegate {
-    private let locationManager: CLLocationManager
-    @Published public private(set) var currentLocation: CLLocationCoordinate2D?
-    
-    private var locationContinuation: CheckedContinuation<CLLocationCoordinate2D, Error>?
-    private var permissionContinuation: CheckedContinuation<Bool, Never>?
-    
-    init(locationManager: CLLocationManager) {
-        self.locationManager = locationManager
-        super.init()
-        self.locationManager.delegate = self
-    }
-    
-    func getCurrentLocation() async throws -> CLLocationCoordinate2D {
-        return try await withCheckedThrowingContinuation { continuation in
-            self.locationContinuation = continuation
-            locationManager.requestLocation()
-        }
-    }
-    
-    func requestPermission() async -> Bool {
-        return await withCheckedContinuation { continuation in
-            self.permissionContinuation = continuation
-            locationManager.requestWhenInUseAuthorization()
-        }
-    }
-    
-    // MARK: - CLLocationManagerDelegate
-    
-    public func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let location = locations.last else { return }
-        currentLocation = location.coordinate
-        locationContinuation?.resume(returning: location.coordinate)
-        locationContinuation = nil
-    }
-    
-    public func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        locationContinuation?.resume(throwing: error)
-        locationContinuation = nil
-    }
-    
-    public func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        let authorized = manager.authorizationStatus == .authorizedWhenInUse || 
-                        manager.authorizationStatus == .authorizedAlways
-        permissionContinuation?.resume(returning: authorized)
-        permissionContinuation = nil
-    }
-}
-
-/// Protocol for geocoding services
-public protocol Geocoder {
-    func reverseGeocode(coordinate: CLLocationCoordinate2D) async throws -> String
-}
-
-/// Core Location-based geocoder implementation
-public class CoreLocationGeocoder: Geocoder {
-    private let geocoder = CLGeocoder()
-    
-    public func reverseGeocode(coordinate: CLLocationCoordinate2D) async throws -> String {
-        let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-        let placemarks = try await geocoder.reverseGeocodeLocation(location)
-        
-        guard let placemark = placemarks.first else {
-            throw GeocodingError.noResults
-        }
-        
-        // Format address from placemark
-        var addressComponents: [String] = []
-        if let name = placemark.name { addressComponents.append(name) }
-        if let locality = placemark.locality { addressComponents.append(locality) }
-        if let administrativeArea = placemark.administrativeArea { addressComponents.append(administrativeArea) }
-        
-        return addressComponents.joined(separator: ", ")
-    }
-}
-
-/// Geocoding errors
-public enum GeocodingError: Error {
-    case noResults
+    private let logProvider: any LoggingProvider
+    private let locationService: any LocationService
+    private let locationDatastore: any LocationDatastore
+    private let geocodingService: any GeocodingService
+    private let geocodingDatastore: any GeocodingDatastore
+    private let geofencingService: any GeofencingService
+    private let geofencingDatastore: any GeofencingDatastore
 }

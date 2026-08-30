@@ -2,52 +2,29 @@
 //  MapView.swift
 //  RDS
 //
-//  Created by Takasur Azeem on 12/7/25.
-//
 
 import SwiftUI
 import MapKit
 
 struct MapView: View {
-    @StateObject private var viewModel = AppDependencyContainer.shared.viewDependencyContainer.makeMapViewModel()
-    @State private var position: MapCameraPosition = .region(
-        MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194),
-            span: MKCoordinateSpan(latitudeDelta: 0.5, longitudeDelta: 0.5)
-        )
-    )
-    
+
+    let viewModel: MapViewModel
+
     var body: some View {
-        NavigationView {
+        NavigationStack {
             ZStack {
-                Map(position: $position) {
-                    ForEach(viewModel.events) { event in
-                        Annotation(event.name, coordinate: event.coordinate) {
-                            VStack {
-                                Image(systemName: "mappin.circle.fill")
-                                    .font(.title)
-                                    .foregroundColor(.red)
-                                
-                                Text(event.name)
-                                    .font(.caption)
-                                    .padding(4)
-                                    .background(Color.white)
-                                    .cornerRadius(4)
-                                    .shadow(radius: 2)
-                            }
-                            .onTapGesture {
-                                viewModel.selectedEvent = event
-                            }
-                        }
+                map
+
+                if let errorMessage = viewModel.errorMessage {
+                    VStack {
+                        ErrorBanner(message: errorMessage)
+                        Spacer()
                     }
                 }
-                .edgesIgnoringSafeArea(.all)
-                
-                // Event Detail Card
+
                 if let selectedEvent = viewModel.selectedEvent {
                     VStack {
                         Spacer()
-                        
                         EventDetailCard(event: selectedEvent) {
                             viewModel.selectedEvent = nil
                         }
@@ -55,86 +32,129 @@ struct MapView: View {
                         .transition(.move(edge: .bottom))
                     }
                 }
-                
-                // Loading Overlay
+
                 if viewModel.isLoading {
-                    Color.black.opacity(0.3)
-                        .edgesIgnoringSafeArea(.all)
-                    
-                    ProgressView("Loading events...")
+                    ProgressView("Finding events near you...")
                         .padding()
-                        .background(Color.white)
-                        .cornerRadius(10)
+                        .background(.regularMaterial)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
             }
             .navigationTitle("Events Map")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Nearby") {
+                        Task { await viewModel.findNearbyEvents() }
+                    }
+                    .disabled(viewModel.isLoading)
+                }
+            }
             .task {
-                await viewModel.loadEvents()
+                await viewModel.start()
             }
         }
+    }
+
+    private var map: some View {
+        Map(position: $position) {
+            ForEach(viewModel.events) { event in
+                Annotation(event.name, coordinate: event.coordinate) {
+                    EventPin(event: event, tint: .red) {
+                        viewModel.selectedEvent = event
+                    }
+                }
+            }
+
+            ForEach(viewModel.nearbyEvents) { event in
+                Annotation(event.name, coordinate: event.coordinate) {
+                    EventPin(event: event, tint: .blue) {
+                        viewModel.selectedEvent = event
+                    }
+                }
+            }
+        }
+        .ignoresSafeArea(edges: .bottom)
+    }
+
+    @State private var position: MapCameraPosition = .region(
+        MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194),
+            span: MKCoordinateSpan(latitudeDelta: 0.5, longitudeDelta: 0.5)
+        )
+    )
+}
+
+struct EventPin: View {
+    let event: Event
+    let tint: Color
+    let onTap: () -> Void
+
+    var body: some View {
+        VStack {
+            Image(systemName: "mappin.circle.fill")
+                .font(.title)
+                .foregroundStyle(tint)
+
+            Text(event.name)
+                .font(.caption)
+                .padding(4)
+                .background(.regularMaterial)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .shadow(radius: 2)
+        }
+        .onTapGesture(perform: onTap)
     }
 }
 
 struct EventDetailCard: View {
     let event: Event
     let onClose: () -> Void
-    
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(event.name)
                     .font(.headline)
-                
+
                 Spacer()
-                
+
                 Button(action: onClose) {
                     Image(systemName: "xmark.circle.fill")
-                        .foregroundColor(.gray)
+                        .foregroundStyle(.secondary)
                         .font(.title3)
                 }
+                .accessibilityLabel("Close")
             }
-            
-            HStack {
-                Image(systemName: "location.fill")
-                    .foregroundColor(.red)
-                Text(event.location)
-                    .font(.subheadline)
-            }
-            
-            HStack {
-                Image(systemName: "calendar")
-                    .foregroundColor(.blue)
+
+            Label(event.location, systemImage: "location.fill")
+                .font(.subheadline)
+
+            Label {
                 Text(event.date, style: .date)
-                    .font(.subheadline)
+            } icon: {
+                Image(systemName: "calendar")
             }
-            
-            HStack {
-                Image(systemName: "clock")
-                    .foregroundColor(.blue)
+            .font(.subheadline)
+
+            Label {
                 Text(event.date, style: .time)
-                    .font(.subheadline)
+            } icon: {
+                Image(systemName: "clock")
             }
-            
+            .font(.subheadline)
+
             Divider()
-            
-            HStack {
-                Text("Coordinates:")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Spacer()
+
+            LabeledContent("Coordinates") {
                 Text("\(event.latitude, specifier: "%.4f"), \(event.longitude, specifier: "%.4f")")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
             }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         .padding()
-        .background(Color.white)
-        .cornerRadius(16)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
         .shadow(radius: 10)
     }
-}
-
-#Preview {
-    MapView()
 }
