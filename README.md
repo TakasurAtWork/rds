@@ -51,6 +51,11 @@ Each framework will have similar layouts. This is to make it easier to navigate 
 
 There should be no "bare" files in any folder; everything should be contained in an appropriate folder. In other words, a folder should contain only files, or only folders, but not a mixture of both.
 
+Two additions to that layout, both learned by getting them wrong:
+
+- **A model shared by two Components in the same Framework belongs to the Framework, not to either Component.** Put it in a `models` folder beside `providers` and `dependency-container`. Leaving it inside whichever Component happened to define it first means the other Component reaches into its sibling's internals, which is exactly the coupling the layout exists to prevent.
+- **Infrastructure used by more than one Framework is its own Framework.** A generic keyed store, for example, is not part of event search merely because event search needed it first. If a second Component imports it, hoist it - otherwise every Framework that wants a cache acquires a dependency on an unrelated domain.
+
 ## Fundamentals
 
 The core architectural pattern used by all frameworks is called RDS, which stands for Repository, Datastore, Service. Each of these parts work together to offer some functionality that a Component will provide. The RDS pattern is founded on SOLID principles from the very beginning, and offers flexibility in development, future maintenance, and testing. Further, RDS is simple and easy to understand. Since it is compartmentalized, it allows multiple developers to work in the same component at the same time without conflict. Segregation of the logic, storage, and access of resources is a fundamental goal of Single Responsibility Principle, the 'S' in SOLID.
@@ -62,10 +67,128 @@ There are some fundamental rules that should be followed when creating any code 
 ![RDS Triad Component Diagram](rds-triad-component-diagram.png)
 
 - Any operation in RDS should be assumed to be asynchronous. Therefore, all methods should use platform-specific asynchronous patterns. In iOS, for example, this should be with the `async` keyword.
+- Because every operation is asynchronous, every part of a triad is reachable from more than one task at once. Types that cross those boundaries must be `Sendable`, and the one stateful member - the Datastore - must be an `actor` or otherwise protected. See [Concurrency](#concurrency); it is not optional detail, it is what makes the async mandate implementable.
+- A Datastore reports an absent record as `nil`. A miss is never an error. `throw` is reserved for a genuine storage fault: unreadable, corrupt, or undecodable.
 - The Repository should always refer to Datastores and Services via an interface (`protocol` or `interface`), which accomplishes Liskov Substitution Principle and Interface Segregation Principle.
 - The Repository's Datastore and Service should be provided to it, instead of having it construct them itself. This is a fundamental principle of Dependency Inversion Principle.
 
 In order to construct an RDS, let's look at the individual components, starting with the simplest.
+
+## Concurrency
+
+Declaring that every operation is asynchronous has a consequence the rest of this
+guide has to answer: the parts of a triad are reached from several tasks at once.
+The Datastore is the sharpest case, because it is the one member deliberately
+kept alive across calls and shared by every Repository the container hands out.
+An architecture that mandates `async` while saying nothing about isolation is
+only half specified, and the half left out is where the data races live.
+
+The rules below are normative.
+
+### Everything that crosses a triad boundary is `Sendable`
+
+Models, Repositories, Services, Datastores, Providers, and Dependency Containers.
+A Repository built on one task and used from a `@MainActor` view model crosses an
+isolation boundary on every call; if it is not `Sendable`, that call is a data
+race the compiler will refuse to allow.
+
+Constrain the generic parameters too. A protocol with
+
+```swift
+func save<Key: Hashable, Value: Codable>(_ value: Value, for key: Key) async throws
+```
+
+cannot be satisfied by an `actor`, because an actor-isolated implementation
+cannot accept a non-`Sendable` parameter from a caller outside its isolation
+domain. Since the guide's own advice is that a Datastore should be an actor, the
+constraint has to be `Hashable & Sendable` and `Codable & Sendable`.
+
+### A Datastore is an `actor`
+
+It holds mutable state and is shared. That is the definition of the problem
+actors solve. A `class` with an unsynchronised dictionary is a race whether or
+not it compiles today.
+
+### Never read-modify-write across an `await`
+
+An `actor` serialises each method body. It does **not** serialise a sequence of
+calls: every `await` is a point where another task may enter. So this loses
+writes, inside an actor or not:
+
+```swift
+// WRONG. Two overlapping calls both read the same snapshot; one event is lost.
+var all: [Event] = try await store.get(with: key) ?? []
+all.append(event)
+try await store.save(all, for: key)
+```
+
+Keep the state in the actor and make the mutation a **synchronous** step, so
+nothing can interleave between the read and the write:
+
+```swift
+// The critical section contains no `await`.
+private func mutate(_ change: (inout [String: Event]) -> Void) -> UInt64 {
+    var current = index ?? [:]
+    change(&current)
+    index = current
+    version &+= 1
+    return version
+}
+
+// Persistence happens afterwards, and skips if a newer mutation superseded it.
+private func persistIfCurrent(_ version: UInt64) async throws {
+    guard version == self.version else { return }
+    try await coreDatastore.save(index ?? [:], for: Self.indexKey)
+}
+```
+
+The version stamp matters: without it an older snapshot's write can land after a
+newer one and drop events that are still in memory. Skipping is safe only because
+every write persists the whole record, so the newest write carries the older
+change too.
+
+The same trap applies to lazy loading. If the loaded value is installed in the
+*calling* continuation rather than inside the shared task, waiters resume first,
+apply their mutations, and are then overwritten by the snapshot that just
+arrived.
+
+### Cancellation is not a failure
+
+`CancellationError` must be rethrown unwrapped. Every `catch` that wraps has to
+let it past first:
+
+```swift
+do {
+    return try await service.getEvent(byId: id)
+} catch let error as CancellationError {
+    throw error                                   // the caller's own decision
+} catch {
+    throw EventSearchError.service(inner: error)
+}
+```
+
+Wrapping it reports "the user navigated away" as a service outage, which then
+drives retries, alerts, and error banners for something that did not go wrong.
+
+### Dependency Containers are `Sendable`, and may be isolated
+
+A container is shared by construction. Hold children as `let`, constructed in
+`init` - a `lazy var` on a shared container is a race in which two first callers
+each run the initialiser, producing exactly the duplicate Datastores this guide
+warns are catastrophic.
+
+Factories must stay synchronous. That is satisfiable, but "synchronous" and
+"callable from any isolation domain" are not the same thing: a Framework wrapping
+a main-affine platform API (`CLLocationManager`, most of UIKit) will need
+`@MainActor` on its container. That is an acceptable, documented deviation
+provided the *products* stay unrestricted - every Repository handed out must
+remain `Sendable` and callable from any task. Isolation stops at the container.
+
+### Compile in Swift 6 language mode
+
+None of the above is enforced in Swift 5 mode; the races simply compile. Swift 6
+is what turns these rules from advice into build failures, which is the only
+form of architectural rule that survives contact with a deadline.
 
 ## Service
 
@@ -138,9 +261,16 @@ public struct Event {
 then our datastore interface could be declared as:
 
 ```swift
-public protocol EventSearchDatastore {
+public protocol EventSearchDatastore: Sendable {
     func get(byId id: String) async throws -> Event?
-    func save(_ event: Event) async throws
+
+    /// Note the explicit id. Caching under `event.id` instead means a service
+    /// that canonicalises ids, follows an alias, or returns a merged record
+    /// files the answer under a key nobody asked for - so the requested id
+    /// misses every single time while the cache fills with unreachable entries.
+    func save(_ event: Event, for id: String) async throws
+
+    func flush() async throws
 }
 ```
 
@@ -149,54 +279,90 @@ Declaring a Datastore that manages only a single type seems rather limiting. Usi
 To improve our code, let's declare a new Datastore using generics so it can store anything that conforms to `Codable` as long as the Key conforms to `Hashable` so we can guarantee the key is unique.
 
 ```swift
-extension Event: Codable {}
+extension Event: Codable, Sendable {}
 
-public protocol KeyedDatastore {
-    func get<Key: Hashable, Value: Codable>(with key: Key) async throws -> Value?
-    func save<Key: Hashable, Value: Codable>(
+public protocol KeyedDatastore: Sendable {
+    func get<Key: Hashable & Sendable, Value: Codable & Sendable>(
+        with key: Key
+    ) async throws -> Value?
+
+    func save<Key: Hashable & Sendable, Value: Codable & Sendable>(
         _ value: Value,
         for key: Key
     ) async throws
+
+    /// Removing an absent key is not an error.
+    func remove<Key: Hashable & Sendable>(key: Key) async throws
+
+    /// Discards every record, so an app-level invalidation - sign-out, account
+    /// switch, a model migration - can be honoured without the caller needing to
+    /// know how storage works.
+    func flush() async throws
 }
 ```
 
-An example of an implementation of this store that retains the data only in memory could easily be accomplished using a `Dictionary` with the key and values matching any types. In Swift 5, this would be done using `Dictionary<AnyHashable: Any>` while in Swift 6, you could use the `any` keyword to say `[any Hashable : Any]`.
+An example of an implementation of this store that retains the data only in memory could easily be accomplished using a `Dictionary` with the key and values matching any types. The storage is a `Dictionary` keyed on `AnyHashable`, since the key type varies per call. Note that `[any Hashable: Any]` does not work: a `Dictionary`'s `Key` must itself conform to `Hashable`, and an existential `any Hashable` does not. `AnyHashable` is the type erasure that does. For the value, prefer `any Sendable` over `Any` so the compiler keeps checking what goes in.
 
 ```swift
-class KeyedMemoryDatastore: KeyedDatastore {
-    func get<Key: Hashable, Value: Codable>(with key: Key) async throws -> Value? {
-        await Task.detached {
-            self.map[key] as? Value
-        }.value
+actor KeyedMemoryDatastore: KeyedDatastore {
+    func get<Key: Hashable & Sendable, Value: Codable & Sendable>(
+        with key: Key
+    ) async throws -> Value? {
+        guard let stored = map[key] else { return nil }
+
+        guard let typed = stored as? Value else {
+            // A hit of the wrong type means two components are sharing a key for
+            // different payloads. Returning nil would report that as a miss and
+            // spin the caller into an endless fetch-and-overwrite loop.
+            throw DatastoreError.incompatibleStoredValue(
+                key: String(describing: key),
+                expected: String(describing: Value.self),
+                inner: nil
+            )
+        }
+        return typed
     }
-    
-    func save<Key: Hashable, Value: Codable>(_ value: Value, for key: Key) async throws {
-        await Task.detached {
-            self.map[key] = value
-        }.value
+
+    func save<Key: Hashable & Sendable, Value: Codable & Sendable>(
+        _ value: Value,
+        for key: Key
+    ) async throws {
+        map[key] = value
     }
-    
-    private var map: [AnyHashable: Any] = [:]
+
+    func remove<Key: Hashable & Sendable>(key: Key) async throws {
+        map[key] = nil
+    }
+
+    func flush() async throws {
+        map.removeAll()
+    }
+
+    private var map: [AnyHashable: any Sendable] = [:]
 }
 ```
 
 We now have a couple of approaches for saving our `Event` objects. One is to have no specifically typed datastore for Events, and just use an implementation of the generic `KeyedDatastore`. For most of our uses, this will be completely appropriate. Another is to continue to use the `EventSearchDatastore` as we declared it above, but for the actual implementation, we can inject an appropriate instance of a datastore for it to use internally. This is useful when the core storage and fetching needs can be done by a generic store but some extra work on the data is needed on save and retrieve. For example, if we went with the latter approach, our implementation of the `EventSearchDatastore` would look like this:
 
 ```swift
-class MainEventSearchDatastore: EventSearchDatastore {
-    init(coreDatastore: KeyedDatastore) {
+actor MainEventSearchDatastore: EventSearchDatastore {
+    init(coreDatastore: any KeyedDatastore) {
         self.coreDatastore = coreDatastore
     }
-    
+
     func get(byId id: String) async throws -> Event? {
         try await coreDatastore.get(with: id)
     }
-    
-    func save(_ event: Event) async throws {
-        try await coreDatastore.save(event, for: event.id)
+
+    func save(_ event: Event, for id: String) async throws {
+        try await coreDatastore.save(event, for: id)
     }
-    
-    private var coreDatastore: KeyedDatastore
+
+    func flush() async throws {
+        try await coreDatastore.flush()
+    }
+
+    private let coreDatastore: any KeyedDatastore
 }
 ```
 
@@ -209,6 +375,99 @@ try await datastore.save(Event(id: eventId, name: "Tech Conference 2024", locati
 let saved: Event? = try await datastore.get(byId: eventId)
 ```
 
+### The Datastore Contract
+
+Because a Datastore is meant to be swappable, its conformances have to be
+interchangeable in observable behaviour, not merely in signature. Four rules make
+that true. Without them, replacing a memory store with a file store changes what
+callers see, and the substitutability this whole design rests on is fiction.
+
+**A miss is `nil`, not a `throw`.** An absent key is the normal case - it is what
+a cold cache looks like, on every first launch. Reserve `throw` for a real storage
+fault. Getting this wrong is worse than it sounds: a store that throws on a miss
+makes the very first request of a fresh install fail instead of falling through to
+the Service, which is the opposite of the flow described above.
+
+**Key identity is the key's stable string form.** Never `hashValue`. Swift seeds
+`Hashable` with a per-process random value, so a filename or record id derived
+from `hashValue` changes on every launch. A durable store built that way has a
+zero percent hit rate across launches and leaks one orphan record per key per
+launch - while looking, from the outside, exactly like a cache that is merely
+cold. Use a stable digest of the key's description.
+
+**The cache key is the key that was requested**, never a field read back off the
+returned value. A backend that canonicalises ids, follows an alias, or returns a
+merged record hands back an object whose id differs from the one asked for; keying
+on it files the answer where nobody will look, so the requested key misses forever
+while the store fills with unreachable entries.
+
+**A hit of the wrong type is reported, not silently treated as a miss.** Two
+components sharing a key for different payloads is a programming error. Returning
+`nil` turns it into an endless fetch-and-overwrite loop. The same holds for a
+stored record that no longer decodes because a model shipped without a cache
+migration: say so, and let the layer above decide.
+
+### Expiry
+
+Freshness is the Datastore's job, and the mechanism is deliberately invisible to
+everything above it: **an expired record reads as absent**, so the Repository's
+ordinary miss path refreshes it with no expiry logic of its own, and callers cannot
+tell a stale entry from a cold one.
+
+Make it a composable wrapper rather than a property of one store, and inject the
+clock so a test can move time instead of sleeping:
+
+```swift
+public struct Expiring<Value: Codable & Sendable>: Codable, Sendable {
+    public let value: Value
+    public let expiresAt: Date?          // nil means "never expires"
+}
+
+struct KeyedExpiringDatastore: KeyedDatastore {
+    func get<Key: Hashable & Sendable, Value: Codable & Sendable>(
+        with key: Key
+    ) async throws -> Value? {
+        let envelope: Expiring<Value>? = try await wrapped.get(with: key)
+        guard let envelope else { return nil }
+
+        guard !envelope.isExpired(asOf: await dateProvider.now()) else {
+            try await wrapped.remove(key: key)   // reclaim it now
+            return nil
+        }
+        return envelope.value
+    }
+
+    private let wrapped: any KeyedDatastore
+    private let timeToLive: TimeInterval
+    private let dateProvider: any DateProvider
+}
+```
+
+A store with no expiry is permanently stale for every key it has ever seen: an
+event whose venue changes on the server is never re-fetched, and a `getAll` that
+treats "the cache is non-empty" as "nothing more to do" never contacts the Service
+again for the life of the install.
+
+### Cache Lifecycle
+
+Expiry handles data going out of date. It does not handle data that has to stop
+existing. So the contract also includes `remove` and `flush`, and the Repository
+above is responsible for calling them:
+
+- **Sign-out and account switch.** Cached records belong to whoever was signed in
+  when they were written. Leaving them means the next user of the device reads the
+  previous user's data - a privacy failure, not a staleness bug.
+- **A model change that invalidates stored records.** If a persisted type gains a
+  required field, every stored copy stops decoding. Flush on version change rather
+  than discovering it one undecodable record at a time.
+- **Server-driven invalidation**, where the backend can say "what you have is
+  wrong".
+
+A Datastore with no way to delete is not merely incomplete. A delete implemented
+as "remove it from the index" while the individual record survives produces an
+event that `getAll` omits and `get(byId:)` still returns - which reads, in a bug
+report, as a caching mystery.
+
 ### Two-Level Datastores
 
 One of the advantages of the Datastore approach relying on the DIP is the ability to make fundamental changes to how data is retained without directly impacting the code above. For example, creating a Datastore that provides an L1/L2 cache approach, where the L1 is fast but expensive and L2 is slow but cheap, can easily be created using existing Datastore approaches. All that would be needed is to create separate implementations of the `KeyedDatastore`, one that uses memory and the other using file, tied together with an implementation of a datastore that knows how to coordinate between them.
@@ -216,34 +475,107 @@ One of the advantages of the Datastore approach relying on the DIP is the abilit
 We already have a "Fast and Expensive" implementation in the form of the `KeyedMemoryDatastore`. A "Slow and Cheap" implementation based around a file-based datastore could be as below:
 
 ```swift
-class KeyedFileDatastore: KeyedDatastore {
-    
+actor KeyedFileDatastore: KeyedDatastore {
+
     init(rootFolder: String) {
         self.rootFolder = rootFolder
+        self.baseUrl = URL
+            .applicationSupportDirectory
+            .appendingPathComponent(rootFolder)
     }
-    
-    func get<Key: Hashable, Value: Codable>(with key: Key) async throws -> Value? {
-        // Note: this code is unsafe!
-        let url = FileManager // An extension method to ease path creation
-            .folderCacheURL(self.rootFolder)
-            .appendingPathComponent("\(key.hashValue)")
-        let data = try Data(contentsOf: url)
-        return try JSONDecoder().decode(Value.self, from: data)
+
+    func get<Key: Hashable & Sendable, Value: Codable & Sendable>(
+        with key: Key
+    ) async throws -> Value? {
+        try await ensureReady()
+        let url = baseUrl.appendingPathComponent(fileName(for: key))
+
+        // An absent key is a miss, never an error. Reading unconditionally makes
+        // every request on a fresh install throw instead of falling through to
+        // the Service - which is the opposite of the flow this guide calls
+        // canonical.
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
+
+        do {
+            return try JSONDecoder().decode(Value.self, from: try Data(contentsOf: url))
+        } catch {
+            // Bytes present but undecodable is a model change shipped without a
+            // cache migration. Reporting it as a miss would overwrite the
+            // evidence and hide the incompatibility.
+            throw DatastoreError.incompatibleStoredValue(
+                key: String(describing: key),
+                expected: String(describing: Value.self),
+                inner: error
+            )
+        }
     }
-    
-    func save<Key: Hashable, Value: Codable>(_ value: Value, for key: Key) async throws {
-        let data = try JSONEncoder().encode(value)
-        let valueType = "\(key.hashValue)"
-        let filePath = FileManager // An extension method to ease path creation
-            .folderCacheURL(self.rootFolder)
-            .appendingPathComponent(valueType)
-            .absoluteString
-        
-        let fileUrl = URL(string: filePath)! // Unsafe for production code!
-        try data.write(to: fileUrl)
+
+    func save<Key: Hashable & Sendable, Value: Codable & Sendable>(
+        _ value: Value,
+        for key: Key
+    ) async throws {
+        try await ensureReady()
+        let url = baseUrl.appendingPathComponent(fileName(for: key))
+
+        do {
+            try JSONEncoder().encode(value).write(to: url, options: .atomic)
+        } catch {
+            throw DatastoreError.writeError(key: String(describing: key), inner: error)
+        }
     }
-    
+
+    func remove<Key: Hashable & Sendable>(key: Key) async throws {
+        try await ensureReady()
+        let url = baseUrl.appendingPathComponent(fileName(for: key))
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        try FileManager.default.removeItem(at: url)
+    }
+
+    func flush() async throws {
+        guard FileManager.default.fileExists(atPath: baseUrl.path) else { return }
+        for url in try FileManager.default.contentsOfDirectory(at: baseUrl, includingPropertiesForKeys: nil) {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Maps a key to a stable, filesystem-safe name.
+    ///
+    /// Deliberately NOT `hashValue`. Swift seeds `Hashable` with a per-process
+    /// random value, so a `hashValue`-derived filename changes on every launch: a
+    /// durable store built that way never reads back anything it wrote in an
+    /// earlier session, and leaks one orphan file per key per launch instead.
+    /// `abs(_:)` on a hash is a second hazard - it traps on `Int.min`.
+    private func fileName<Key: Hashable & Sendable>(for key: Key) -> String {
+        SHA256
+            .hash(data: Data(String(describing: key).utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    /// Directory setup belongs here, not in `init`: an initialiser cannot throw
+    /// into an async caller, so doing it there forces `try?` and discards the
+    /// reason the store is unusable - and performs blocking I/O on whichever
+    /// actor built the container, which is the main one at launch.
+    private func ensureReady() async throws {
+        if let readiness { return try await readiness.value }
+        let url = baseUrl
+        let task = Task<Void, Error> {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        readiness = task
+        do {
+            try await task.value
+        } catch {
+            readiness = nil
+            throw DatastoreError.writeError(key: "<storage-directory>", inner: error)
+        }
+    }
+
     private let rootFolder: String
+    private let baseUrl: URL
+    private var readiness: Task<Void, Error>?
 }
 ```
 
@@ -284,31 +616,58 @@ sequenceDiagram
 ```
 
 ```swift
-class KeyedTwoLevelDatastore: KeyedDatastore {
-    
-    init(l1: KeyedDatastore, l2: KeyedDatastore) {
-        self.levelOne = l1
-        self.levelTwo = l2
+struct KeyedTwoLevelDatastore: KeyedDatastore {
+
+    init(levelOne: any KeyedDatastore, levelTwo: any KeyedDatastore) {
+        self.levelOne = levelOne
+        self.levelTwo = levelTwo
     }
-    
-    func get<Key: Hashable, Value: Codable>(with key: Key) async throws -> Value? {
-        if let val: Value = try await levelOne.get(with: key) {
-            return val
-        } else if let val: Value = try await levelTwo.get(with: key) {
-            try await levelOne.save(val, for: key)
-            return val
-        } else {
+
+    func get<Key: Hashable & Sendable, Value: Codable & Sendable>(
+        with key: Key
+    ) async throws -> Value? {
+        if let hit: Value = try await levelOne.get(with: key) {
+            return hit
+        }
+        guard let hit: Value = try await levelTwo.get(with: key) else {
             return nil
         }
+        try await levelOne.save(hit, for: key)
+        return hit
     }
-    
-    func save<Key: Hashable, Value: Codable>(_ value: Value, for key: Key) async throws {
+
+    func save<Key: Hashable & Sendable, Value: Codable & Sendable>(
+        _ value: Value,
+        for key: Key
+    ) async throws {
         try await levelOne.save(value, for: key)
         try await levelTwo.save(value, for: key)
     }
-    
-    private var levelOne: KeyedDatastore
-    private var levelTwo: KeyedDatastore
+
+    func remove<Key: Hashable & Sendable>(key: Key) async throws {
+        // Both levels, even if the first throws. Clearing only L1 leaves a copy
+        // in L2 that the next read promotes straight back up.
+        do {
+            try await levelOne.remove(key: key)
+        } catch {
+            try await levelTwo.remove(key: key)
+            throw error
+        }
+        try await levelTwo.remove(key: key)
+    }
+
+    func flush() async throws {
+        do {
+            try await levelOne.flush()
+        } catch {
+            try await levelTwo.flush()
+            throw error
+        }
+        try await levelTwo.flush()
+    }
+
+    private let levelOne: any KeyedDatastore
+    private let levelTwo: any KeyedDatastore
 }
 ```
 
@@ -373,36 +732,79 @@ A concrete implementation of the `EventSearchRepository` would use our `EventSea
 import Foundation
 import CoreLocation
 
-class MainEventSearchRepository: EventSearchRepository {
+struct MainEventSearchRepository: EventSearchRepository {
     init(
-        datastore: EventSearchDatastore,
-        service: EventSearchService
+        datastore: any EventSearchDatastore,
+        service: any EventSearchService
     ) {
         self.datastore = datastore
         self.service = service
     }
-    
+
     func getEvent(byId id: String) async throws -> Event {
         if let event = try await datastore.get(byId: id) {
             return event
         }
-        
+
         let event = try await service.getEvent(byId: id)
-        try await datastore.save(event)
+
+        // Keyed by the id that was requested, not by the id that came back.
+        try await datastore.save(event, for: id)
         return event
     }
-    
+
     func findEvents(near location: CLLocationCoordinate2D) async throws -> [Event] {
         try await service.findEvents(near: location)
     }
-    
-    
-    private let datastore: EventSearchDatastore
-    private let service: EventSearchService
+
+    private let datastore: any EventSearchDatastore
+    private let service: any EventSearchService
 }
 ```
 
 Since we declared the implementation of `EventSearchRepository` with injectable lookup and cache, it becomes trivial to test the logic inside it. We can provide our own test versions of `EventSearchDatastore` and `EventSearchService` to the Repository to return any data we like, such as a Service that always returns the same value, a Service that always fails, or a Service that returns corrupted or invalid data. In addition, using Diagnostics, different Service and Datastore implementations can be swapped around to enhance testing.
+
+### Coalescing Concurrent Requests
+
+A Repository is stateless and ephemeral, so on a cold cache N simultaneous callers
+each miss, each call the Service, and each write the same value back. Two screens
+loading at launch is enough to reproduce it.
+
+The fix cannot live in the Repository - in-flight requests are state, and a
+Repository is forbidden from holding any. It belongs to the Datastore, the
+component that owns state by design. Keep the *policy* in the Repository by having
+it supply the work; the Datastore guarantees only that the work runs once.
+
+```swift
+// In the Datastore protocol.
+func loadOnce(
+    id: String,
+    using load: @escaping @Sendable () async throws -> Event
+) async throws -> Event
+
+// In the actor's implementation.
+func loadOnce(
+    id: String,
+    using load: @escaping @Sendable () async throws -> Event
+) async throws -> Event {
+    if let existing = inFlight[id] {
+        return try await existing.value          // join the request in progress
+    }
+    let task = Task { try await load() }
+    inFlight[id] = task
+    defer { inFlight[id] = nil }                 // cleared on success and failure
+    return try await task.value
+}
+
+// At the call site, the Repository still decides what loading means.
+let event = try await datastore.loadOnce(id: id) {
+    try await service.getEvent(byId: id)
+}
+```
+
+Clearing the entry on failure as well as success matters: otherwise one failed
+fetch pins a poisoned task in the map and every later caller for that key receives
+the original error forever.
 
 ## Provider
 
@@ -610,6 +1012,50 @@ class MainProductSearchRepository: ProductSearchRepository {
 
 Here, you can see that there is no way that the Product Search Repository instance can throw any errors that are not `ProductSearchError`s. Plus, the callers of these methods can get the specific reason for the failure, if they care, or just handle the issue as needed. For example, in the do/catch block for saving a fetched product back into the datastore, the error returns the `Product` it tried to save along with the reason for the error. If the caller is ok with the fact that the value was returned from the server successfully, but failed to save in the datastore, they could just simply use the Product returned in the error. This approach is somewhat flakey and would require extensive documentation to make the callers aware that this could happen. A better approach might be to simply log the failure of the datastore writes as warnings and continue with the flow, though this risks these warnings being missed (or just ignored) leading to a fault hanging around longer than it should. Like all approaches to error handling, there are pros and cons.
 
+### Let the Compiler Enforce the Hierarchy
+
+The guarantee above - that a component only ever throws its own error type - holds
+only for as long as every author remembers to wrap every throw site, with nothing
+checking. Swift can check it now. Typed throws turn the convention into a
+compile-time requirement:
+
+```swift
+public protocol EventSearchRepository: Sendable {
+    func getEvent(byId id: String) async throws(EventSearchError) -> Event
+}
+```
+
+The remark earlier in this chapter that Swift, unlike Kotlin, cannot declare which
+errors a method throws no longer holds. Prefer typed throws on Repository
+protocols, where the entire point is a small, closed set of failures a caller can
+reason about.
+
+Two rules go with it.
+
+**`CancellationError` passes through unwrapped.** It is not a fault in any layer;
+see the Concurrency chapter.
+
+**A swallowed error must still be reported.** Treating a failed cache read as a
+miss is legitimate and often correct - the value is still obtainable from the
+Service. Doing it *silently* is not, because a store that fails every read then
+looks like a store that is merely always cold, and the app quietly makes a network
+call for every single request.
+
+```swift
+private func cachedEvent(byId id: String) async -> Event? {
+    do {
+        return try await datastore.get(byId: id)
+    } catch {
+        await logProvider.warning("cache read failed for \(id), falling through - \(error)")
+        return nil
+    }
+}
+```
+
+The same applies to `try?` on a write, and to any `catch` that returns an empty
+array. An empty result that a user reads as "you have nothing" must never be how a
+decode failure presents itself.
+
 ## Dependency Containers
 
 At this point it should be clear that in this architecture there are many moving parts. Any system that relies on Inversion of Control will, by design, have numerous dependencies that must be provided whenever an instance of a component is needed. Having to provide multiple dependencies every time a Repository is needed puts a tremendous burden on the consumers of a package. This can lead to shortcuts that violate fundamental rules for a Clean Architecture and make the entire system more brittle and harder to maintain.
@@ -624,6 +1070,15 @@ Dependency Containers should be long lived and created as early in the app start
 
 Typically there will be a single Dependency Container (DC) per package. The DC is named `PackageDependencyContainer` and will have one or more `makeComponent` factory methods. Since the consuming component is only interested in the Repositories, they will be `public`. All others should be `private`. Finally, all factory methods must NOT be asynchronous. In many cases, a Repository will be needed in a place where calling an async method will not be possible.
 
+Synchronous is not the same as unisolated. A Framework wrapping a main-affine
+platform API needs `@MainActor` on its container, which is fine as long as
+everything it hands out stays `Sendable` and callable from any task - the
+isolation has to stop at the container. What a synchronous factory does mean is
+that **nothing in a Datastore's initialiser may do work that can fail.** An
+initialiser cannot throw into an async caller, so I/O there gets written as `try?`
+and the reason the store is unusable is thrown away. Move setup into an
+idempotent, lazily awaited step on the actor and report its failure properly.
+
 Let's go back to our previous examples, where we now have two different Repositories: `EventDiscoveryRepository`, and `EventSearchRepository`. At some particular point, the user needs to get event data for the current location. They also want to ensure that log messages go to our off-site logging service. To create an instance of the `EventDiscoveryRepository` would mean that it must pass in numerous parameters. This is a very cumbersome ask for the users of the package. Our simple example above, in reality, requires many more Providers, such as an `ApiKeyProvider`, a `RadiusProvider`, and a `HostnameProvider`. Merely asking for an `EventDiscoveryRepository` would result in five (or more?) parameters.
 
 This would require you to know where to find all of these Providers at every point where a Repository was needed. Obviously this is not ideal. The Dependency Container tames this and creates a much more ergonomic approach to generating providers.
@@ -635,57 +1090,61 @@ Ideally, the request for a Repository should have zero parameters. Obviously thi
 ```swift
 import Foundation
 
-class EventDiscoveryDependencyContainer {
+final class EventDiscoveryDependencyContainer: Sendable {
     init(
-        hostProvoder: HostProvider,
+        hostProvider: HostProvider,
         eventDiscoveryAPIKeyProvider: EventDiscoveryAPIKeyProvider,
         eventSearchAPIKeyProvider: EventSearchAPIKeyProvider,
         currentLocationProvider: CurrentLocationProvider
     ) {
-        self.hostProvoder = hostProvoder
+        self.hostProvider = hostProvider
         self.eventDiscoveryAPIKeyProvider = eventDiscoveryAPIKeyProvider
         self.eventSearchAPIKeyProvider = eventSearchAPIKeyProvider
         self.currentLocationProvider = currentLocationProvider
-        
-        self.eventDiscoveryDatastore = MainEventDiscoveryDatastore()
-        self.eventSearchDatastore = MainEventSearchDatastore()
+
+        self.eventDiscoveryDatastore = MainEventDiscoveryDatastore(
+            coreDatastore: KeyedMemoryDatastore()
+        )
+        self.eventSearchDatastore = MainEventSearchDatastore(
+            coreDatastore: KeyedMemoryDatastore()
+        )
     }
-    
-    func makeEventSearchRepository() -> EventSearchRepository {
+
+    func makeEventSearchRepository() -> any EventSearchRepository {
         MainEventSearchRepository(
             datastore: self.eventSearchDatastore,
             service: makeEventSearchService()
         )
     }
-    
-    func makeEventDiscoveryRepository() -> EventDiscoveryRepository {
+
+    func makeEventDiscoveryRepository() -> any EventDiscoveryRepository {
         MainEventDiscoveryRepository(
-            datastore: self.eventDiscoveryDatastore,
-            service: makeEventDiscoveryService()
+            service: makeEventDiscoveryService(),
+            locationProvider: currentLocationProvider
         )
     }
-    
-    private func makeEventSearchService() -> EventSearchService {
+
+    private func makeEventSearchService() -> any EventSearchService {
         MainEventSearchService(
             hostProvider: hostProvider,
             apiKeyProvider: eventSearchAPIKeyProvider
         )
     }
-    
-    private func makeEventDiscoveryService() -> EventDiscoveryService {
+
+    private func makeEventDiscoveryService() -> any EventDiscoveryService {
         MainEventDiscoveryService(
             hostProvider: hostProvider,
             apiKeyProvider: eventDiscoveryAPIKeyProvider,
             currentLocationProvider: currentLocationProvider
         )
     }
-    
-    private let hostProvoder: HostProvider
+
+    private let hostProvider: HostProvider
     private let eventDiscoveryAPIKeyProvider: EventDiscoveryAPIKeyProvider
     private let eventSearchAPIKeyProvider: EventSearchAPIKeyProvider
     private let currentLocationProvider: CurrentLocationProvider
-    private let eventSearchDatastore: EventSearchDatastore
-    private let eventDiscoveryDatastore: EventDiscoveryDatastore
+    private let eventSearchDatastore: any EventSearchDatastore
+    private let eventDiscoveryDatastore: any EventDiscoveryDatastore
 }
 ```
 
@@ -694,49 +1153,52 @@ Here is a typical Dependency Container. As you can see, the external dependencie
 This example lacks an important use case, which is when one component managed by the DC is a dependency of another component in the DC. Imagine if instead of the current location management system being an external RDS component, it was declared and written in this package. Knowing that the current location's datastore would contain the information we need, you might be tempted to just make a parameter for `CurrentLocationDatastore` as part of the `EventDiscoveryService` initializer. This would be a serious mistake, because you have just made one type directly dependent upon another type. The correct way here would be to have the `CurrentLocationDatastore` also comply with the `CurrentLocationProvider` interface. This way, any object that conforms to the interface would be passable to the service. In the future, if something needed to be changed, it would be a simple matter of swapping out the implementations instead of rewriting the signature of the event discovery service.
 
 ```swift
-class EventDiscoveryDependencyContainer {
+final class EventDiscoveryDependencyContainer: Sendable {
     init(
-        hostProvoder: HostProvider,
+        hostProvider: HostProvider,
         eventDiscoveryAPIKeyProvider: EventDiscoveryAPIKeyProvider,
         eventSearchAPIKeyProvider: EventSearchAPIKeyProvider
     ) {
-        self.hostProvoder = hostProvoder
+        self.hostProvider = hostProvider
         self.eventDiscoveryAPIKeyProvider = eventDiscoveryAPIKeyProvider
         self.eventSearchAPIKeyProvider = eventSearchAPIKeyProvider
-        
-        
-        self.eventDiscoveryDatastore = MainEventDiscoveryDatastore()
-        self.eventSearchDatastore = MainEventSearchDatastore()
+
+        self.eventDiscoveryDatastore = MainEventDiscoveryDatastore(
+            coreDatastore: KeyedMemoryDatastore()
+        )
+        self.eventSearchDatastore = MainEventSearchDatastore(
+            coreDatastore: KeyedMemoryDatastore()
+        )
+
+        // Held as its concrete type, because it is published under two
+        // protocols: `CurrentLocationDatastore` inside this framework, and
+        // `CurrentLocationProvider` to everything outside it.
         self.currentLocationDatastore = MainCurrentLocationDatastore()
     }
-    
-    func makeEventSearchRepository() -> EventSearchRepository {}
-    
-    func makeEventDiscoveryRepository() -> EventDiscoveryRepository {}
-    
-    private func makeEventSearchService() -> EventSearchService {}
-    
-    private func makeEventDiscoveryService() -> EventDiscoveryService {
-        return MainEventDiscoveryService(
+
+    func makeEventSearchRepository() -> any EventSearchRepository { /* ... */ }
+
+    func makeEventDiscoveryRepository() -> any EventDiscoveryRepository { /* ... */ }
+
+    private func makeEventSearchService() -> any EventSearchService { /* ... */ }
+
+    private func makeEventDiscoveryService() -> any EventDiscoveryService {
+        // Passed AS the Provider. No cast is involved or possible: the
+        // conformance below is what makes this expression type-check, and it is
+        // why nothing here depends on `MainCurrentLocationDatastore`.
+        MainEventDiscoveryService(
             hostProvider: hostProvider,
             apiKeyProvider: eventDiscoveryAPIKeyProvider,
-            currentLocationProvider: currentLocationDatastore as CurrentLocationProvider
+            currentLocationProvider: currentLocationDatastore
         )
-        
     }
-    
-    private let hostProvoder: HostProvider
+
+    private let hostProvider: HostProvider
     private let eventDiscoveryAPIKeyProvider: EventDiscoveryAPIKeyProvider
     private let eventSearchAPIKeyProvider: EventSearchAPIKeyProvider
-    private let eventSearchDatastore: EventSearchDatastore
-    private let currentLocationDatastore: CurrentLocationDatastore
-    private let eventDiscoveryDatastore: EventDiscoveryDatastore
-}
-
-extension MainCurrentLocationDatastore: CurrentLocationProvider {
-    func getCurrentLocation() async throws -> CLLocationCoordinate2D {
-        ...
-    }
+    private let eventSearchDatastore: any EventSearchDatastore
+    private let currentLocationDatastore: MainCurrentLocationDatastore
+    private let eventDiscoveryDatastore: any EventDiscoveryDatastore
 }
 ```
 
@@ -749,6 +1211,23 @@ It is likely that the Application being created will have RDS triads build for i
 Given our previous example, our App could create an `AppDependencyContainer` and have as a member property a reference to a constructed `EventDiscoveryDependencyContainer`. This container can be constructed lazily, leaving the initialization until needed. Then, instead of numerous Dependency Containers having to be located in the application code, only a single instance of the `AppDependencyContainer` will need to be. Any components that need a Repository will be able to then ask that single DC for a child DC and be able to fetch the Repository that they need.
 
 Finally, it is vitally important to have only a single instance of any particular DC. Since DCs contain the state of the various RDS parts, having multiple instances means multiple instances of datastores. This WILL lead to state mismanagement and subtle infuriating errors.
+
+Two things follow, and neither is optional.
+
+**Hold children as `let`, built in `init`.** A `lazy var` on a shared container is
+not atomic: two first callers can each run the initialiser and each construct a
+child container with its own Datastores over the same storage. The rule above is
+what makes that catastrophic, and a `lazy var` is the most common way to violate
+it by accident. Containers are cheap - build them eagerly.
+
+**Own the single instance; do not advertise it.** A `static let shared` is the
+obvious way to guarantee one instance, and it contradicts the Provider chapter,
+which exists to argue that a component should be handed what it needs instead of
+reaching for a global. It also makes a consumer's dependencies invisible at the
+call site and impossible to substitute in a test. Construct the root container
+once in the application entry point and pass it down - through the SwiftUI
+environment, or as a constructor argument. Uniqueness then becomes a property of
+the object graph rather than a rule upheld by convention.
 
 ## Putting It All Together
 
@@ -810,150 +1289,202 @@ This repository demonstrates the RDS architecture with multiple dependency conta
 
 ```
 📂 RDS Project
-├── 📁 AppDependencyContainer (Root)
+├── 📁 AppDependencyContainer (root, one instance, created in RDSApp)
 │   ├── 📁 EventDiscoveryDependencyContainer
-│   │   └── Manages event search components
+│   │   ├── event-search      (repository + datastore + service + errors)
+│   │   └── event-management  (repository + datastore + service + errors)
 │   ├── 📁 AuthenticationDependencyContainer
-│   │   └── Manages authentication and session
-│   ├── 📁 LocationDependencyContainer
-│   │   └── Manages location services
+│   │   └── authentication    (repository + session & credential datastores + service)
+│   ├── 📁 LocationDependencyContainer   (@MainActor - wraps CLLocationManager)
+│   │   ├── current-location  (repository + datastore + service)
+│   │   ├── geocoding         (repository + datastore + service)
+│   │   └── geofencing        (repository + datastore + service)
 │   └── 📁 ViewDependencyContainer
-│       └── Manages ViewModels with injected dependencies
+│       └── ViewModels, built from Repositories
+└── 📁 Storage (a Framework in its own right, used by all of the above)
+    └── keyed-datastore       (memory, file, two-level, expiring)
 ```
+
+`Storage` is separate because more than one Framework needs a keyed store. Left
+inside the Component that happened to want it first, every other Framework would
+acquire a dependency on an unrelated domain to get a cache.
 
 ### Container Responsibilities
 
 #### 1. AppDependencyContainer
-The root-level container that coordinates all framework-level containers. It provides:
-- Singleton access pattern via `AppDependencyContainer.shared`
-- Lazy initialization of framework containers
-- Convenience methods for common operations
-- Central point for dependency management
+
+The root container. It owns exactly one instance of each Framework container,
+constructed eagerly in `init`, and it is where the application supplies what the
+Frameworks declared they need: a logging destination, a clock, an API key, a
+keychain service name.
+
+It has no `shared`. The single instance is created in `RDSApp` and passed down
+through the SwiftUI environment, so a consumer's dependencies are visible at its
+call site and substitutable in a test.
+
+`@MainActor`, because one of its children must be. Everything it hands out is
+`Sendable` and usable from any task.
 
 **Location:** [`RDS/AppDependencyContainer.swift`](RDS/AppDependencyContainer.swift)
 
 #### 2. EventDiscoveryDependencyContainer
-Manages the event discovery framework components:
-- Creates `EventSearchRepository` instances
-- Maintains stateful `EventSearchDatastore`
-- Provides `EventSearchService` implementations
-- Handles event-related data flow
+
+Two components, each a full triad:
+
+- **event-search** - reads someone else's catalogue. Its store is a two-level
+  cache (memory over file) behind a fifteen-minute time-to-live, and it owns the
+  in-flight request map that stops N simultaneous misses becoming N service calls.
+- **event-management** - the user's own events. Durable, with no expiry, and one
+  authoritative record rather than a per-event record plus a list of them.
+
+Only `makeEventSearchRepository()` and `makeEventManagementRepository()` are
+public. The Service factories are private, so no caller can reach past a
+Repository to bypass its caching or its rules.
 
 **Location:** [`RDS/EventDiscovery/dependency-container/EventDiscoveryDependencyContainer.swift`](RDS/EventDiscovery/dependency-container/EventDiscoveryDependencyContainer.swift)
 
 #### 3. AuthenticationDependencyContainer
-Manages authentication and user session components:
-- Creates `AuthenticationService` instances
-- Maintains `SessionManager` state
-- Provides `UserProfileService`
-- Handles credential storage via `CredentialStore`
+
+A full triad. `SessionDatastore` holds the current session and is the single
+source of truth for who is signed in; `CredentialDatastore` is the durable half,
+storing a token in the keychain rather than a password. `AuthenticationRepository`
+coordinates them with the Service, and is the only thing published.
+
+It also publishes `makeCurrentUserProvider()`. That is the cross-component rule in
+practice: the session datastore conforms to `CurrentUserProvider` and is handed out
+*as* that Provider, so nothing outside this Framework depends on how session state
+is held.
 
 **Location:** [`RDS/Authentication/dependency-container/AuthenticationDependencyContainer.swift`](RDS/Authentication/dependency-container/AuthenticationDependencyContainer.swift)
 
-**Key Components:**
-- `AuthenticationService` - Handles login/logout operations
-- `SessionManager` - Maintains authentication state
-- `UserProfileService` - Manages user profile data
-- `CredentialStore` - Secure credential storage
-
 #### 4. LocationDependencyContainer
-Manages location services and geofencing:
-- Creates `LocationService` instances
-- Maintains `LocationTracker` state
-- Provides `GeofencingService`
-- Handles geocoding operations
+
+`@MainActor`, and a documented deviation: `CLLocationManager` is main-affine and
+its delegate callbacks must land in one predictable isolation domain. The factories
+remain synchronous and every Repository they return is `Sendable`, so the isolation
+stops here.
+
+Each component gets its own `CLLocationManager`. A manager has a single `delegate`
+slot, so sharing one means whichever component attaches second silently takes
+ownership of every callback - which is how geofence events end up delivered to a
+delegate that ignores them.
+
+`makeCurrentLocationProvider()` publishes the Repository, not the Datastore, so a
+consumer inherits the permission check and the last-known-location fallback rather
+than a raw cached value that may never have been populated.
 
 **Location:** [`RDS/Location/dependency-container/LocationDependencyContainer.swift`](RDS/Location/dependency-container/LocationDependencyContainer.swift)
 
-**Key Components:**
-- `LocationService` - Current location and permissions
-- `GeofencingService` - Region monitoring
-- `LocationTracker` - Location state management
-- `Geocoder` - Reverse geocoding
-
 #### 5. ViewDependencyContainer
-Manages view-level dependencies and ViewModels:
-- Creates ViewModel instances with proper dependencies
-- Coordinates between framework containers
-- Ensures ViewModels receive required services
+
+Builds ViewModels from the root container's flat factory methods - never by
+reaching through one container into another's children. A view receives a finished
+ViewModel and learns nothing about which Frameworks were involved.
 
 **Location:** [`RDS/Views/dependency-container/ViewDependencyContainer.swift`](RDS/Views/dependency-container/ViewDependencyContainer.swift)
-
-**Factory Methods:**
-- `makeHomeViewModel()` - Creates HomeViewModel with EventSearchRepository
-- `makeMapViewModel()` - Creates MapViewModel with EventSearchRepository
-- `makeSettingsViewModel()` - Creates SettingsViewModel with AuthenticationService
 
 ### Usage Examples
 
 #### Basic Usage - Getting a Repository
 
 ```swift
-// Access the shared app container
-let appContainer = AppDependencyContainer.shared
+// The root container is created once, in the app entry point, and passed down.
+// There is no `.shared`: see the Provider chapter on why a component should be
+// handed what it needs rather than reach for a global.
+let appContainer = AppDependencyContainer(
+    logProvider: OSLogLoggingProvider(category: "app"),
+    dateProvider: SystemDateProvider(),
+    eventSearchAPIKeyProvider: BundleEventSearchAPIKeyProvider(),
+    keychainService: "com.example.session"
+)
 
-// Get a repository directly
+// Ask for a Repository - never for the Service or Datastore behind it.
 let eventRepository = appContainer.makeEventSearchRepository()
 
-// Use the repository
-let events = try await eventRepository.getAllEvents()
+let event = try await eventRepository.getEvent(byId: "evt123")
 ```
 
 #### Using ViewModels with Dependency Injection
 
 ```swift
-// In your SwiftUI View
+// In your SwiftUI View. The ViewModel arrives finished; the view knows nothing
+// about which frameworks were involved in building it.
 struct HomeView: View {
-    @StateObject private var viewModel: HomeViewModel
-    
-    init() {
-        let container = AppDependencyContainer.shared.viewDependencyContainer
-        _viewModel = StateObject(wrappedValue: container.makeHomeViewModel())
-    }
-    
+    let viewModel: HomeViewModel
+
     var body: some View {
-        // View implementation
+        List(viewModel.events) { event in
+            Text(event.name)
+        }
+        .task {
+            await viewModel.start()
+        }
     }
+}
+
+// The parent owns it, so it is created once rather than on every re-evaluation
+// of the view's body.
+struct RootView: View {
+    init(viewDependencyContainer: ViewDependencyContainer) {
+        _homeViewModel = State(initialValue: viewDependencyContainer.makeHomeViewModel())
+    }
+
+    var body: some View {
+        HomeView(viewModel: homeViewModel)
+    }
+
+    @State private var homeViewModel: HomeViewModel
 }
 ```
 
 #### Accessing Framework-Specific Containers
 
 ```swift
-// Access specific framework containers
-let authContainer = AppDependencyContainer.shared.authenticationDependencyContainer
-let authService = authContainer.makeAuthenticationService()
+// Frameworks reach each other through Provider protocols, published by the
+// container that owns the state. Never through another container's children.
+let currentUser: any CurrentUserProvider = appContainer.makeCurrentUserProvider()
+let currentLocation: any CurrentLocationProvider = appContainer.makeCurrentLocationProvider()
 
-let locationContainer = AppDependencyContainer.shared.locationDependencyContainer
-let locationService = locationContainer.makeLocationService()
+// Repositories, not Services. A public Service factory would let a caller
+// bypass every business rule and cache the Repository exists to apply.
+let authRepository = appContainer.makeAuthenticationRepository()
+let locationRepository = appContainer.makeLocationRepository()
 ```
 
 #### Using Multiple Services Together
 
 ```swift
-// ViewModels automatically receive coordinated dependencies
-class HomeViewModel: ObservableObject {
-    private let eventSearchRepository: EventSearchRepository
-    
-    init(eventSearchRepository: EventSearchRepository) {
-        self.eventSearchRepository = eventSearchRepository
+// A ViewModel takes Repositories and holds no data of its own beyond what it is
+// told. Observing the Repository's stream - rather than fetching a private copy -
+// is what stops two screens showing the same data from drifting apart.
+@Observable
+@MainActor
+final class HomeViewModel {
+    private(set) var events: [Event] = []
+
+    init(eventManagementRepository: any EventManagementRepository) {
+        self.eventManagementRepository = eventManagementRepository
     }
-    
-    func loadEvents() async {
-        // Repository handles all coordination internally
-        events = try await eventSearchRepository.getAllEvents()
+
+    func start() async {
+        let changes = await eventManagementRepository.observeEvents()
+        for await events in changes {
+            self.events = events
+        }
     }
+
+    private let eventManagementRepository: any EventManagementRepository
 }
 ```
 
 ### Benefits of This Architecture
 
 1. **Separation of Concerns**: Each container manages its own domain
-2. **Testability**: Easy to inject mock dependencies for testing
+2. **Testability**: A Repository's Datastore and Service are constructor parameters, so a test substitutes both and drives the logic between them directly. `RDSTests` exercises this - the doubles are ordinary types, with no mocking framework involved
 3. **Maintainability**: Changes to one container don't affect others
 4. **Scalability**: New containers can be added without modifying existing code
-5. **Type Safety**: All dependencies are strongly typed
-6. **Single Source of Truth**: Stateful components are managed centrally
+5. **Type Safety**: All dependencies are strongly typed, and the graph compiles in Swift 6 language mode, so isolation mistakes are build failures rather than intermittent bugs
+6. **Single Source of Truth**: State lives in a Datastore, and consumers that must not drift apart observe its change stream rather than each holding a fetched copy
 
 ### Adding New Containers
 
@@ -961,7 +1492,7 @@ To add a new dependency container:
 
 1. Create the container class in an appropriate directory
 2. Define factory methods for your components
-3. Add the container as a lazy property in `AppDependencyContainer`
+3. Add the container as a `let` property of `AppDependencyContainer`, constructed in its `init`
 4. Update `ViewDependencyContainer` if ViewModels need the new services
 
 Example:
@@ -994,8 +1525,10 @@ public func makeNotificationService() -> NotificationService {
 ### Best Practices
 
 1. **Keep Containers Focused**: Each container should manage a single domain
-2. **Use Lazy Initialization**: Containers should be created only when needed
-3. **Maintain Singleton Pattern**: Only one instance of AppDependencyContainer
+2. **Build Children Eagerly**: Hold them as `let`, constructed in `init`. Containers are cheap, and a `lazy var` on a shared container is a race that can duplicate the Datastores that must be unique
+3. **Own the Single Instance, Don't Advertise It**: One root container, created in the app entry point and passed down. No `static let shared`
 4. **Inject Dependencies**: Never create dependencies directly in ViewModels
-5. **Use Protocols**: Always reference dependencies via protocols/interfaces
-6. **Document Responsibilities**: Clearly document what each container manages
+5. **Use Protocols**: Always reference dependencies via protocols/interfaces, and return protocol types from factories
+6. **Publish Repositories Only**: Service and Datastore factories stay private, or callers will bypass the rules a Repository exists to apply
+7. **Keep Isolation at the Container**: A container may be `@MainActor` when it wraps a main-affine API, but everything it hands out stays `Sendable`
+8. **Document Responsibilities**: Clearly document what each container manages
